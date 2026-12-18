@@ -251,19 +251,26 @@ void android_main(struct android_app* app) {
       // Read all pending events.
 
       for (;;) {
-        int events;
-        struct android_poll_source* source;
+        int events = 0;
+        struct android_poll_source* source = nullptr;
         // If the timeout is zero, returns immediately without blocking.
         // If the timeout is negative, waits indefinitely until an event appears.
         const int timeoutMilliseconds =
             (!appState.Resumed && !program->IsSessionRunning() && app->destroyRequested == 0) ? -1 : 0;
-        if (ALooper_pollAll(timeoutMilliseconds, nullptr, &events, (void**)&source) < 0) {
+        const int pollResult =
+            ALooper_pollOnce(timeoutMilliseconds, nullptr, &events, (void**)&source);
+        if (pollResult == ALOOPER_POLL_ERROR || pollResult == ALOOPER_POLL_TIMEOUT ||
+            pollResult == ALOOPER_POLL_WAKE) {
           break;
         }
 
         // Process this event.
         if (source != nullptr) {
           source->process(app, source);
+        }
+        // Avoid blocking the render loop once a blocking wait has produced an event.
+        if (timeoutMilliseconds < 0) {
+          break;
         }
       }
 

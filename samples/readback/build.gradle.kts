@@ -4,7 +4,7 @@ plugins {
 }
 android {
     compileSdk = 35
-    ndkVersion = "26.3.11579264"
+    ndkVersion = "27.2.12479018"
     namespace = "com.bytedance.pico.secure_mr_demo.readback"
     defaultConfig {
         minSdk = 34

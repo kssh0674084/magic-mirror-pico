@@ -86,7 +86,7 @@ Magic Mirror 是一款面向 PICO MR（混合现实）头显的应用：它把�
 
 ## 构建
 
-环境要求：Android SDK 35、NDK 26.3.11579264、CMake 3.22.1、Java 17、Gradle 8.13。
+环境要求：Android SDK 35、NDK 27.2.12479018、CMake 3.22.1、Java 17、Gradle 8.13。
 
 ```bash
 ./gradlew assembleRelease
