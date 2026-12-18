@@ -75,40 +75,42 @@ Magic Mirror 是一款面向 PICO MR（混合现实）头显的应用：它把�
 
 ## 安装与启动
 
-1. 从 Releases 页面下载最新 APK（如 `magic-mirror-pico-debug.apk`）。
+1. 从 Releases 页面或 Vibe Lab 作品页下载最新 APK（魔镜 v1.0.1）。
 2. 安装到头显：
    ```bash
-   adb install -r magic-mirror-pico-debug.apk
+   adb install -r <下载的 apk 文件>
    ```
    或在头显文件管理器中点击 APK 安装。
-3. 确认模型 API 服务可访问后打开 **Magic Mirror**，首次启动按提示允许相机/透视权限。
+3. 确认模型 API 服务可访问后打开 **魔镜（Magic Mirror）**，首次启动按提示允许相机/透视权限。
 4. 等待约 1–2 秒出现画面，状态面板开始跳动即可按操作说明使用。
 
 ## 构建
 
-环境要求：Android SDK 34、NDK 26.3.11579264、CMake 3.22.1、Java 17。
+环境要求：Android SDK 35、NDK 26.3.11579264、CMake 3.22.1、Java 17、Gradle 8.13。
 
 ```bash
-cd pico_vst/SpatialML-Samples-main
-./gradlew :samples:readback:assembleReadback_cpuDebug
+./gradlew assembleRelease
 ```
+
+（Windows 使用 `gradlew.bat assembleRelease`）
 
 产物路径：
 
 ```
-samples/readback/build/outputs/apk/readback_cpu/debug/readback-readback_cpu-debug.apk
+samples/readback/build/outputs/apk/readback_cpu/release/readback-readback_cpu-release-unsigned.apk
 ```
 
 ## 目录结构
 
 ```
-pico_vst/SpatialML-Samples-main/
 ├── base/                        # OpenXR 渲染框架、手柄输入、合成层、覆盖层渲染
 ├── external/                    # OpenXR SDK 与 nlohmann_json（离线构建用）
+├── scripts/compile_glsl.cmake   # 着色器编译辅助脚本
 ├── samples/readback/            # 应用本体
+│   ├── AndroidManifest.xml
 │   ├── cpp/readback_file.cpp    # 流式通信、编解码、魔镜 UI 绘制、交互逻辑
 │   ├── cpp/readback_file.h
-│   └── src/main/java/...        # WebSocket、H.264 硬解、权限与界面桥接
+│   └── src/main/                # Java 桥接（WebSocket、H.264 硬解）与图标资源
 ├── settings.gradle
 └── build.gradle.kts
 ```

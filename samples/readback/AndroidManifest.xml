@@ -18,9 +18,16 @@
 		android:allowBackup="false"
 		android:hasCode="true"
 		android:usesCleartextTraffic="true"
-
-        android:label="ReadBack Buffer Check"
+		android:icon="@mipmap/ic_spatial_launcher"
+		android:roundIcon="@mipmap/ic_spatial_launcher"
+        android:label="魔镜"
 		>
+		<meta-data
+			android:name="icon.3d.list"
+			android:resource="@array/icon_3d_list" />
+		<meta-data
+			android:name="icon.sdf.list"
+			android:resource="@array/icon_sdf_list" />
 		<activity
 			android:name=".ReadbackActivity"
 			android:configChanges="screenSize|screenLayout|orientation|keyboardHidden|keyboard|navigation|uiMode"

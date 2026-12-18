@@ -3,14 +3,14 @@ plugins {
     id("org.jetbrains.kotlin.android")
 }
 android {
-    compileSdk = 34
+    compileSdk = 35
     ndkVersion = "26.3.11579264"
     namespace = "com.bytedance.pico.secure_mr_demo.readback"
     defaultConfig {
         minSdk = 34
-        targetSdk = 34
-        versionCode = 1
-        versionName = "1.0"
+        targetSdk = 35
+        versionCode = 2
+        versionName = "v1.0.1"
         applicationId = "com.bytedance.pico.secure_mr_demo.readback"
         externalNativeBuild {
             cmake {
@@ -45,25 +45,6 @@ android {
     productFlavors {
         create("readback_cpu") {
             dimension = "version"
-
-        }
-        create("readback_vulkan") {
-            dimension = "version"
-            externalNativeBuild {
-                cmake {
-                    arguments.add("-DREADBACK_USE_GPU=1")
-                    arguments.add("-DREADBACK_USE_VULKAN=1")
-                }
-            }
-        }
-        create("readback_opengl") {
-            dimension = "version"
-            externalNativeBuild {
-                cmake {
-                    arguments.add("-DREADBACK_USE_GPU=1")
-                    arguments.add("-DREADBACK_USE_OPENGL=1")
-                }
-            }
         }
     }
     externalNativeBuild {
