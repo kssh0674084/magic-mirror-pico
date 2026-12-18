@@ -1,0 +1,28 @@
+# The workspace root holds scratch files from experiments; only the files needed to build and
+# run the Magic Mirror PICO client are tracked in this repository.
+/*
+!/.gitignore
+!/README.md
+!/pico_vst/
+/pico_vst/*
+!/pico_vst/SpatialML-Samples-main/
+/pico_vst/SpatialML-Samples-main/*
+!/pico_vst/SpatialML-Samples-main/.gitignore
+!/pico_vst/SpatialML-Samples-main/LICENSE
+!/pico_vst/SpatialML-Samples-main/THIRD_PARTY_NOTICE
+!/pico_vst/SpatialML-Samples-main/build.gradle.kts
+!/pico_vst/SpatialML-Samples-main/gradle.properties
+!/pico_vst/SpatialML-Samples-main/gradlew
+!/pico_vst/SpatialML-Samples-main/gradlew.bat
+!/pico_vst/SpatialML-Samples-main/settings.gradle
+!/pico_vst/SpatialML-Samples-main/base/
+!/pico_vst/SpatialML-Samples-main/cmake/
+!/pico_vst/SpatialML-Samples-main/external/
+!/pico_vst/SpatialML-Samples-main/gradle/
+!/pico_vst/SpatialML-Samples-main/samples/
+/pico_vst/SpatialML-Samples-main/samples/*
+!/pico_vst/SpatialML-Samples-main/samples/readback/
+# nlohmann_json: only the single header (and license) is needed for building
+/pico_vst/SpatialML-Samples-main/external/nlohmann_json/*
+!/pico_vst/SpatialML-Samples-main/external/nlohmann_json/single_include/
+!/pico_vst/SpatialML-Samples-main/external/nlohmann_json/LICENSE.MIT
