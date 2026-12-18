@@ -1142,34 +1142,28 @@ int64_t NumberField(const nlohmann::json& json, const char* key, int64_t fallbac
   return fallback;
 }
 
-// Bilinear RGB24 resize; used to map the square readback tensor onto the 16:9 stream canvas.
-void ResizeRgbBilinear(const std::vector<uint8_t>& src, int sw, int sh, int dw, int dh,
-                       std::vector<uint8_t>& dst) {
+// Nearest-neighbour RGB24 resize; used to map the square readback tensor onto the 16:9 stream
+// canvas. Coordinates are precomputed once per call: debug builds compile at -O0, so a bilinear
+// loop cost ~60-140 ms per 512->840 frame and held the uplink at 6-10 fps.
+void ResizeRgbNearest(const std::vector<uint8_t>& src, int sw, int sh, int dw, int dh,
+                      std::vector<uint8_t>& dst) {
   dst.resize(static_cast<size_t>(dw) * dh * 3);
+  std::vector<int> xs(dw);
+  for (int x = 0; x < dw; ++x) {
+    int sx = (2 * x + 1) * sw / (2 * dw);
+    if (sx >= sw) sx = sw - 1;
+    xs[x] = sx * 3;
+  }
   for (int y = 0; y < dh; ++y) {
-    const float fy = (y + 0.5f) * sh / dh - 0.5f;
-    int y0 = static_cast<int>(std::floor(fy));
-    const float wy = fy - y0;
-    int y1 = std::min(sh - 1, std::max(0, y0 + 1));
-    y0 = std::max(0, std::min(sh - 1, y0));
-    const uint8_t* row0 = src.data() + static_cast<size_t>(y0) * sw * 3;
-    const uint8_t* row1 = src.data() + static_cast<size_t>(y1) * sw * 3;
+    int sy = (2 * y + 1) * sh / (2 * dh);
+    if (sy >= sh) sy = sh - 1;
+    const uint8_t* row = src.data() + static_cast<size_t>(sy) * sw * 3;
     uint8_t* out = dst.data() + static_cast<size_t>(y) * dw * 3;
     for (int x = 0; x < dw; ++x) {
-      const float fx = (x + 0.5f) * sw / dw - 0.5f;
-      int x0 = static_cast<int>(std::floor(fx));
-      const float wx = fx - x0;
-      int x1 = std::min(sw - 1, std::max(0, x0 + 1));
-      x0 = std::max(0, std::min(sw - 1, x0));
-      for (int c = 0; c < 3; ++c) {
-        const float v00 = row0[x0 * 3 + c];
-        const float v01 = row0[x1 * 3 + c];
-        const float v10 = row1[x0 * 3 + c];
-        const float v11 = row1[x1 * 3 + c];
-        const float top = v00 + (v01 - v00) * wx;
-        const float bottom = v10 + (v11 - v10) * wx;
-        out[x * 3 + c] = static_cast<uint8_t>(std::min(255.f, std::max(0.f, top + (bottom - top) * wy)));
-      }
+      const int sx = xs[x];
+      out[x * 3 + 0] = row[sx + 0];
+      out[x * 3 + 1] = row[sx + 1];
+      out[x * 3 + 2] = row[sx + 2];
     }
   }
 }
@@ -1719,8 +1713,10 @@ void ReadbackCheck::CacheReadbackFrame(const XrReadbackTensorBufferPICO* tensorB
     if (changed) {
       mUniqueFramesInWindow++;
       mFrameGeneration++;
-      // Raw readback only needs the overlay compose while no styled server frame exists yet.
-      needRawCompose = !gStream.hasOutput;
+      // Raw readback needs the overlay compose while no styled server frame exists yet, and
+      // continuously while the side grip is held to preview the live camera picture (otherwise
+      // the raw preview would freeze on the frame from the moment the grip was pressed).
+      needRawCompose = !gStream.hasOutput || gShowRawPreview.load();
     }
 
     mFrameRgb.assign(src, src + expectedBytes);
@@ -1841,7 +1837,7 @@ void ReadbackCheck::ComposeOverlayFromCurrent() {
       if (mFrameW == mFrameH && mFrameW == kReadbackSize) {
         // Undo the square squeeze so the raw preview matches the real 16:9 camera view.
         std::vector<uint8_t> unsqueezed;
-        ResizeRgbBilinear(mComposeSrc, srcW, srcH, kStreamWidth, kStreamHeight, unsqueezed);
+        ResizeRgbNearest(mComposeSrc, srcW, srcH, kStreamWidth, kStreamHeight, unsqueezed);
         mComposeSrc.swap(unsqueezed);
         srcW = kStreamWidth;
         srcH = kStreamHeight;
@@ -1945,9 +1941,12 @@ void ReadbackCheck::UplinkLoop() {
       height = mFrameH;
       rgb = mFrameRgb;
     }
+    // Take the pacing timestamp before the resize/encode work so the whole per-frame CPU cost
+    // counts inside the 1/20 s budget instead of being added on top of it.
+    const auto frameTime = std::chrono::steady_clock::now();
     if (width != kStreamWidth || height != kStreamHeight) {
       std::vector<uint8_t> streamRgb;
-      ResizeRgbBilinear(rgb, width, height, kStreamWidth, kStreamHeight, streamRgb);
+      ResizeRgbNearest(rgb, width, height, kStreamWidth, kStreamHeight, streamRgb);
       rgb.swap(streamRgb);
       width = kStreamWidth;
       height = kStreamHeight;
@@ -1969,8 +1968,8 @@ void ReadbackCheck::UplinkLoop() {
       seq = ++gStream.seq;
       sessionId = gStream.sessionId;
       // Pace from when the frame was taken, not from when the encode finished, so the
-      // encode time is part of the 1/20 s budget instead of stretching the period.
-      gStream.lastSend = encodeStart;
+      // resize and encode time is part of the 1/20 s budget instead of stretching the period.
+      gStream.lastSend = frameTime;
       gStream.framesSent++;
       gStream.sentInWindow++;
       gStream.bytesSent += encoded.size();
