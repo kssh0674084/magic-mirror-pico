@@ -48,8 +48,8 @@ constexpr int kUplinkJpegQuality = 60;
 // answers with 648x360 regardless, so the readback stays at 512.
 constexpr int kReadbackSize = 512;
 // Stream canvas used by the server and the web client (16:9). The VST readback tensor is a
-// 512x512 square that squeezes the camera picture horizontally, so it is stretched back to
-// this size before uplink and when shown raw.
+// 512x512 square picture with correct proportions, so it is centre-cropped to 16:9 and scaled
+// uniformly to this size before uplink and when shown raw (never stretched).
 constexpr int kStreamWidth = 840;
 constexpr int kStreamHeight = 480;
 // PRO 6000 box serves plain ws on 18080; override at runtime with
@@ -1142,20 +1142,36 @@ int64_t NumberField(const nlohmann::json& json, const char* key, int64_t fallbac
   return fallback;
 }
 
-// Nearest-neighbour RGB24 resize; used to map the square readback tensor onto the 16:9 stream
-// canvas. Coordinates are precomputed once per call: debug builds compile at -O0, so a bilinear
+// Maps the square readback tensor onto the 16:9 stream canvas without distorting the picture:
+// centre-crop the source to the destination aspect ratio, then scale uniformly (nearest
+// neighbour, coordinates precomputed once per call). Debug builds compile at -O0, so a bilinear
 // loop cost ~60-140 ms per 512->840 frame and held the uplink at 6-10 fps.
-void ResizeRgbNearest(const std::vector<uint8_t>& src, int sw, int sh, int dw, int dh,
-                      std::vector<uint8_t>& dst) {
+void ResizeRgbCenterCrop(const std::vector<uint8_t>& src, int sw, int sh, int dw, int dh,
+                         std::vector<uint8_t>& dst) {
   dst.resize(static_cast<size_t>(dw) * dh * 3);
+  int cropW = sw;
+  int cropH = sh;
+  int cropX = 0;
+  int cropY = 0;
+  if (static_cast<int64_t>(sw) * dh > static_cast<int64_t>(sh) * dw) {
+    cropW = static_cast<int>(static_cast<int64_t>(sh) * dw / dh);
+    if (cropW < 1) cropW = 1;
+    if (cropW > sw) cropW = sw;
+    cropX = (sw - cropW) / 2;
+  } else if (static_cast<int64_t>(sw) * dh < static_cast<int64_t>(sh) * dw) {
+    cropH = static_cast<int>(static_cast<int64_t>(sw) * dh / dw);
+    if (cropH < 1) cropH = 1;
+    if (cropH > sh) cropH = sh;
+    cropY = (sh - cropH) / 2;
+  }
   std::vector<int> xs(dw);
   for (int x = 0; x < dw; ++x) {
-    int sx = (2 * x + 1) * sw / (2 * dw);
+    int sx = cropX + (2 * x + 1) * cropW / (2 * dw);
     if (sx >= sw) sx = sw - 1;
     xs[x] = sx * 3;
   }
   for (int y = 0; y < dh; ++y) {
-    int sy = (2 * y + 1) * sh / (2 * dh);
+    int sy = cropY + (2 * y + 1) * cropH / (2 * dh);
     if (sy >= sh) sy = sh - 1;
     const uint8_t* row = src.data() + static_cast<size_t>(sy) * sw * 3;
     uint8_t* out = dst.data() + static_cast<size_t>(y) * dw * 3;
@@ -1835,9 +1851,10 @@ void ReadbackCheck::ComposeOverlayFromCurrent() {
       srcH = mFrameH;
       mComposeSrc.assign(mFrameRgb.begin(), mFrameRgb.end());
       if (mFrameW == mFrameH && mFrameW == kReadbackSize) {
-        // Undo the square squeeze so the raw preview matches the real 16:9 camera view.
+        // Centre-crop and scale to the same 16:9 frame as the styled output so the raw preview
+        // matches the server picture exactly.
         std::vector<uint8_t> unsqueezed;
-        ResizeRgbNearest(mComposeSrc, srcW, srcH, kStreamWidth, kStreamHeight, unsqueezed);
+        ResizeRgbCenterCrop(mComposeSrc, srcW, srcH, kStreamWidth, kStreamHeight, unsqueezed);
         mComposeSrc.swap(unsqueezed);
         srcW = kStreamWidth;
         srcH = kStreamHeight;
@@ -1946,7 +1963,7 @@ void ReadbackCheck::UplinkLoop() {
     const auto frameTime = std::chrono::steady_clock::now();
     if (width != kStreamWidth || height != kStreamHeight) {
       std::vector<uint8_t> streamRgb;
-      ResizeRgbNearest(rgb, width, height, kStreamWidth, kStreamHeight, streamRgb);
+      ResizeRgbCenterCrop(rgb, width, height, kStreamWidth, kStreamHeight, streamRgb);
       rgb.swap(streamRgb);
       width = kStreamWidth;
       height = kStreamHeight;
