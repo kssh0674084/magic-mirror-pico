@@ -3,6 +3,7 @@
 /*
 !/.gitignore
 !/README.md
+!/media/
 !/pico_vst/
 /pico_vst/*
 !/pico_vst/SpatialML-Samples-main/

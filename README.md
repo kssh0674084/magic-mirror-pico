@@ -4,6 +4,12 @@ Magic Mirror 是一款 PICO MR（混合现实）应用：它把真实世界变�
 
 > **注意**：本应用需要连接**模型的 API** 才能对现实画面进行实时风格转换，对网络要求较高。请确保设备能够访问模型 API，并使用低延迟、稳定的网络（建议与模型服务处于同一局域网或使用低延迟 Wi-Fi）；网络不佳时会出现帧率下降、延迟增大或画面断续，严重时自动回退显示原始画面并持续重连。
 
+## 演示视频
+
+[▶ 点击观看演示视频（media/pico.mp4）](media/pico.mp4)
+
+<video src="media/pico.mp4" controls width="800"></video>
+
 ## 运行环境
 
 - PICO MR 头显（Android 14 / OpenXR，arm64-v8a）
