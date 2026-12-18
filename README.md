@@ -6,9 +6,13 @@ Magic Mirror 是一款 PICO MR（混合现实）应用：它把真实世界变�
 
 ## 演示视频
 
-[▶ 点击观看演示视频（media/pico.mp4）](media/pico.mp4)
+[▶ 演示视频 1（media/pico.mp4）](media/pico.mp4)
 
 <video src="media/pico.mp4" controls width="800"></video>
+
+[▶ 演示视频 2（media/pico2.mp4）](media/pico2.mp4)
+
+<video src="media/pico2.mp4" controls width="800"></video>
 
 ## 截图
 
