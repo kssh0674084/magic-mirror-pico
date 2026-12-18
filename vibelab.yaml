@@ -1,0 +1,50 @@
+app:
+  id: "7720593082961510427"
+  name: "魔镜"
+  slogan: "把现实世界变成可交互的艺术魔镜"
+  description: |
+    【PICO Space Program 参赛作品】魔镜（Magic Mirror）是一款面向 PICO MR 头显的实时风格化应用：它通过头显透视相机实时采集现实画面，上传至 AI 模型 API 进行风格转换，并把转换后的画面呈现在金色魔镜造型的虚拟屏上，让你在现实场景中看到“会变魔术的镜子”。
+
+    魔镜支持日漫赛璐璐、16 色像素画、3D 动画电影、定格黏土 4 种风格预设；右手柄射线指向虚拟屏底部的风格按钮并扣动扳机即可切换，也可用摇杆循环切换；按住右手侧键可实时查看未经处理的真实原画，松开立即回到风格化画面；按下左手摇杆可在“跟随左手柄”和“固定在视野前方”之间切换虚拟屏摆放。
+
+    虚拟屏内置实时状态面板，直观显示输出帧率、实景帧率、端到端延迟以及上下行帧率与速率。
+
+    重要说明：本应用本身不包含风格化模型，运行时必须连接可用的 AI 模型 API，并对网络延迟与稳定性有较高要求；推荐在低延迟局域网或稳定 Wi-Fi 环境下使用。未连接服务或网络不佳时会自动回退显示真实原画并持续重连，恢复后自动切回风格化画面。
+  tags:
+    - "vibelab_server_vibe_app_tag_media_entertainment"
+  category: "application"
+  icon: "assets/icon.jpg"
+  landscape: "assets/landscape.jpeg"
+  detail_images:
+    - "assets/detail-1.jpeg"
+    - "assets/detail-2.jpeg"
+    - "assets/detail-3.jpeg"
+    - "assets/detail-4.jpeg"
+    - "assets/detail-5.jpeg"
+  videos:
+    - file: "assets/demo.mp4"
+      cover: "assets/demo-cover.jpeg"
+
+version:
+  name: "v1.0.1"
+  notes: |
+    魔镜 v1.0.1 首次发布：
+    - 实时风格化魔镜画面：VST 实景采集 → AI 模型 API 风格转换 → 虚拟屏显示（约 15–20 fps）。
+    - 金色浮雕镜框、宝石饰件、MAGIC MIRROR 标题栏与实时状态面板（OUT / VST / LAT / UP / DN）。
+    - 4 种风格预设：日漫赛璐璐、16 色像素画、3D 动画电影、定格黏土动画。
+    - 手柄射线与扳机切换风格；按住右手侧键查看真实原画；左手摇杆切换虚拟屏跟随/固定。
+    - 断线自动重连并回退显示原画；画面按 16:9 居中裁切等比缩放，不拉伸不变形。
+    运行需连接可用的 AI 模型 API，并对网络延迟与稳定性有较高要求。
+  contact_email: ""
+  review_notes: "本应用依赖外部 AI 模型 API 进行实时风格化；未连接服务时仅显示本地真实 VST 画面并持续重连。推荐在低延迟局域网或稳定 Wi-Fi 下体验，网络良好时端到端延迟约 1–2 秒、输出约 15–20 fps。首次启动需允许相机/透视权限。"
+
+build:
+  repo_url: "https://github.com/kssh0674084/magic-mirror-pico"
+  repo_visibility: "public"
+  tech_stack: "android_spatial"
+  ai_tool: "Trae CLI"
+  ai_model: "图像转化模型"
+  features:
+    - "mixed_reality"
+    - "controller_support"
+  teammates: []
