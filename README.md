@@ -10,6 +10,12 @@ Magic Mirror 是一款 PICO MR（混合现实）应用：它把真实世界变�
 
 <video src="media/pico.mp4" controls width="800"></video>
 
+## 截图
+
+| | |
+| --- | --- |
+| ![截图 1](media/Screenshot_2026.12.18-18.59.42.jpeg) | ![截图 2](media/Screenshot_2026.12.18-18.59.44.jpeg) |
+
 ## 运行环境
 
 - PICO MR 头显（Android 14 / OpenXR，arm64-v8a）
