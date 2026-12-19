@@ -41,12 +41,6 @@ android {
             isJniDebuggable = false
         }
     }
-    flavorDimensions += "version"
-    productFlavors {
-        create("readback_cpu") {
-            dimension = "version"
-        }
-    }
     externalNativeBuild {
         cmake {
             version = "3.22.1"

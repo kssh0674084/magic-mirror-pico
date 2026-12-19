@@ -97,7 +97,7 @@ Magic Mirror 是一款面向 PICO MR（混合现实）头显的应用：它把�
 产物路径：
 
 ```
-samples/readback/build/outputs/apk/readback_cpu/release/readback-readback_cpu-release-unsigned.apk
+samples/readback/build/outputs/apk/release/readback-release-unsigned.apk
 ```
 
 ## 目录结构
