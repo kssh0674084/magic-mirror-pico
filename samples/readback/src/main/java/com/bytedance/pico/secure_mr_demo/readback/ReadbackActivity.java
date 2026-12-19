@@ -48,6 +48,8 @@ public class ReadbackActivity extends NativeActivity {
         super.onCreate(savedInstanceState);
         // Keep the panels on for as long as this app is in front.
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        // Give native code the files dir before the WebSocket thread reads the saved server URL.
+        nativeInitStorage(getFilesDir().getAbsolutePath());
         // Streaming client is independent of the camera permission, start it as early as possible.
         WsClient.start();
     }
@@ -98,4 +100,6 @@ public class ReadbackActivity extends NativeActivity {
     }
 
     public native void nativeSetPermission(String permission, boolean granted);
+
+    private static native void nativeInitStorage(String filesDir);
 }

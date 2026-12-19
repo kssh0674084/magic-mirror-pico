@@ -45,8 +45,8 @@ public final class H264OutputDecoder {
         if (chunk == null || chunk.length == 0) return null;
         try {
             if (codec == null) {
-                width = w > 0 ? w : 840;
-                height = h > 0 ? h : 480;
+                width = w > 0 ? w : 1272;
+                height = h > 0 ? h : 720;
                 MediaFormat format = MediaFormat.createVideoFormat("video/avc", width, height);
                 format.setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, 1024 * 1024);
                 codec = MediaCodec.createDecoderByType("video/avc");

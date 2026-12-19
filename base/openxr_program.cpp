@@ -1142,6 +1142,7 @@ struct OpenXrProgram : IOpenXrProgram {
     std::vector<XrCompositionLayerBaseHeader*> layers;
     XrCompositionLayerProjection layer{XR_TYPE_COMPOSITION_LAYER_PROJECTION};
     std::vector<XrCompositionLayerProjectionView> projectionLayerViews;
+    XrCompositionLayerQuad cursorLayer{XR_TYPE_COMPOSITION_LAYER_QUAD};
     if (frameState.shouldRender == XR_TRUE) {
       if (RenderLayer(frameState.predictedDisplayTime, projectionLayerViews, layer)) {
         layers.push_back(reinterpret_cast<XrCompositionLayerBaseHeader*>(&layer));
@@ -1170,6 +1171,19 @@ struct OpenXrProgram : IOpenXrProgram {
 
         XrSwapchainImageReleaseInfo releaseInfo{XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};
         CHECK_XRCMD(xrReleaseSwapchainImage(m_overlaySwapchain.handle, &releaseInfo));
+
+        // The cursor swapchain is re-acquired/released every frame while it may be submitted,
+        // otherwise xrEndFrame rejects the layer as "swapchain has not been released".
+        if (m_cursorInitialized) {
+          uint32_t cursorImageIndex = 0;
+          XrSwapchainImageAcquireInfo cursorAcquireInfo{XR_TYPE_SWAPCHAIN_IMAGE_ACQUIRE_INFO};
+          CHECK_XRCMD(xrAcquireSwapchainImage(m_cursorSwapchain.handle, &cursorAcquireInfo, &cursorImageIndex));
+          XrSwapchainImageWaitInfo cursorWaitInfo{XR_TYPE_SWAPCHAIN_IMAGE_WAIT_INFO};
+          cursorWaitInfo.timeout = XR_INFINITE_DURATION;
+          CHECK_XRCMD(xrWaitSwapchainImage(m_cursorSwapchain.handle, &cursorWaitInfo));
+          XrSwapchainImageReleaseInfo cursorReleaseInfo{XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};
+          CHECK_XRCMD(xrReleaseSwapchainImage(m_cursorSwapchain.handle, &cursorReleaseInfo));
+        }
 
         // Overlay placement: by default the quad is parked a little in front of / above the left
         // controller and turned towards the user; the thumbstick click falls back to head-locked.
@@ -1204,6 +1218,8 @@ struct OpenXrProgram : IOpenXrProgram {
 
         // Right controller aim ray: intersect it with the overlay quad and forward the hit
         // point (overlay UV) to the app so it can drive the style buttons and draw the beam.
+        bool showCursor = false;
+        XrVector3f cursorRayEnd{0.f, 0.f, 0.f};
         if (m_secureMrProgram) {
           bool rayActive = false;
           XrVector3f rayOrigin{0.f, 0.f, 0.f};
@@ -1287,6 +1303,8 @@ struct OpenXrProgram : IOpenXrProgram {
             rayActive = true;
           }
           m_secureMrProgram->SetOverlayPointer(rayActive, rayOrigin, rayEnd, hitU, hitV, m_pointerPressed);
+          showCursor = m_cursorInitialized && hitU >= 0.f && hitU <= 1.f && hitV >= 0.f && hitV <= 1.f;
+          cursorRayEnd = rayEnd;
         }
 
         // Submit two quads with different poses for left/right eyes
@@ -1316,6 +1334,46 @@ struct OpenXrProgram : IOpenXrProgram {
         quadR.pose = quadPose;
         quadR.size = quadL.size;
         layers.push_back(reinterpret_cast<XrCompositionLayerBaseHeader*>(&quadR));
+
+        // Topmost contact cursor layer: always composited after the mirror quads so the dot
+        // stays visible over the picture, pills and server keyboard.
+        if (showCursor) {
+          XrSpaceLocation headLoc{XR_TYPE_SPACE_LOCATION};
+          XrResult headRes = XR_ERROR_HANDLE_INVALID;
+          if (m_viewSpace != XR_NULL_HANDLE) {
+            headRes = xrLocateSpace(m_viewSpace, m_appSpace, frameState.predictedDisplayTime, &headLoc);
+          }
+          const bool headOk =
+              m_viewSpace != XR_NULL_HANDLE && XR_SUCCEEDED(headRes) &&
+              (headLoc.locationFlags & XR_SPACE_LOCATION_POSITION_VALID_BIT) != 0 &&
+              (headLoc.locationFlags & XR_SPACE_LOCATION_ORIENTATION_VALID_BIT) != 0;
+          XrPosef cursorPose{};
+          cursorPose.orientation.w = 1.f;
+          cursorPose.position = cursorRayEnd;
+          if (headOk) {
+            const XrVector3f toHead = Math::Vec::Sub(headLoc.pose.position, cursorRayEnd);
+            const float dist = std::sqrt(toHead.x * toHead.x + toHead.y * toHead.y + toHead.z * toHead.z);
+            if (dist > 1e-4f) {
+              // Pull the quad a few millimetres toward the viewer so it sits in front of the mirror.
+              cursorPose.position = {cursorRayEnd.x + toHead.x / dist * 0.004f,
+                                     cursorRayEnd.y + toHead.y / dist * 0.004f,
+                                     cursorRayEnd.z + toHead.z / dist * 0.004f};
+            }
+            cursorPose.orientation = Math::Vec::QuatFacingTarget(cursorPose.position, headLoc.pose.position);
+          } else {
+            cursorPose.orientation = quadPose.orientation;
+          }
+          cursorLayer.space = m_appSpace;
+          cursorLayer.eyeVisibility = XR_EYE_VISIBILITY_BOTH;
+          cursorLayer.layerFlags = quadL.layerFlags;
+          cursorLayer.subImage.swapchain = m_cursorSwapchain.handle;
+          cursorLayer.subImage.imageArrayIndex = 0;
+          cursorLayer.subImage.imageRect.offset = {0, 0};
+          cursorLayer.subImage.imageRect.extent = {m_cursorSwapchain.width, m_cursorSwapchain.height};
+          cursorLayer.pose = cursorPose;
+          cursorLayer.size = {0.024f, 0.024f};
+          layers.push_back(reinterpret_cast<XrCompositionLayerBaseHeader*>(&cursorLayer));
+        }
       }
     }
 
@@ -1394,6 +1452,69 @@ struct OpenXrProgram : IOpenXrProgram {
     m_graphicsPlugin->UploadRgbaToSwapchainImages(m_overlayImages, W, H, m_overlayRgba);
     m_overlayInitialized = true;
     Log::Write(Log::Level::Info, Fmt("OpenXR|Overlay: Created overlay swapchain %dx%d and uploaded initial content", W, H));
+  }
+
+  // Small transparent swapchain holding the aim-ray contact cursor. It is submitted as a
+  // composition layer after the overlay quads, so the pointer dot can never be hidden behind
+  // the mirror picture, buttons or the server address keyboard.
+  void CreateCursorSwapchain() {
+    if (m_cursorInitialized) return;
+    const int W = 64;
+    const int H = 64;
+    m_cursorSwapchain.width = W;
+    m_cursorSwapchain.height = H;
+    XrSwapchainCreateInfo swapchainCreateInfo{XR_TYPE_SWAPCHAIN_CREATE_INFO};
+    swapchainCreateInfo.arraySize = 1;
+    swapchainCreateInfo.format = m_colorSwapchainFormat;
+    swapchainCreateInfo.width = W;
+    swapchainCreateInfo.height = H;
+    swapchainCreateInfo.mipCount = 1;
+    swapchainCreateInfo.faceCount = 1;
+    swapchainCreateInfo.sampleCount = 1;
+    swapchainCreateInfo.usageFlags = XR_SWAPCHAIN_USAGE_TRANSFER_DST_BIT | XR_SWAPCHAIN_USAGE_SAMPLED_BIT;
+    CHECK_XRCMD(xrCreateSwapchain(m_session, &swapchainCreateInfo, &m_cursorSwapchain.handle));
+    uint32_t imageCount = 0;
+    CHECK_XRCMD(xrEnumerateSwapchainImages(m_cursorSwapchain.handle, 0, &imageCount, nullptr));
+    m_cursorImages = m_graphicsPlugin->AllocateSwapchainImageStructs(imageCount, swapchainCreateInfo);
+    CHECK_XRCMD(xrEnumerateSwapchainImages(m_cursorSwapchain.handle, imageCount, &imageCount, m_cursorImages[0]));
+
+    std::vector<uint8_t> rgba(static_cast<size_t>(W) * H * 4, 0);
+    auto coverage = [](float v) {
+      if (v <= 0.f) return 0.f;
+      if (v >= 1.f) return 1.f;
+      return v;
+    };
+    for (int y = 0; y < H; ++y) {
+      for (int x = 0; x < W; ++x) {
+        const float dx = static_cast<float>(x) + 0.5f - W * 0.5f;
+        const float dy = static_cast<float>(y) + 0.5f - H * 0.5f;
+        const float r = std::sqrt(dx * dx + dy * dy);
+        const float dotA = coverage(12.5f - r);
+        const float ringA = std::min(coverage(30.f - r), coverage(r - 21.f));
+        uint8_t cr = 0, cg = 0, cb = 0;
+        float alpha = 0.f;
+        if (dotA > 0.f) {
+          cr = 255;
+          cg = 255;
+          cb = 255;
+          alpha = dotA;
+        } else if (ringA > 0.f) {
+          cr = 120;
+          cg = 232;
+          cb = 255;
+          alpha = ringA;
+        }
+        if (alpha <= 0.f) continue;
+        const size_t idx = (static_cast<size_t>(y) * W + x) * 4;
+        rgba[idx + 0] = cr;
+        rgba[idx + 1] = cg;
+        rgba[idx + 2] = cb;
+        rgba[idx + 3] = static_cast<uint8_t>(alpha * 255.f);
+      }
+    }
+    m_graphicsPlugin->UploadRgbaToSwapchainImages(m_cursorImages, W, H, rgba);
+    m_cursorInitialized = true;
+    Log::Write(Log::Level::Info, Fmt("OpenXR|Cursor: Created %dx%d topmost cursor swapchain", W, H));
   }
 
   bool RenderLayer(XrTime predictedDisplayTime, std::vector<XrCompositionLayerProjectionView>& projectionLayerViews,
@@ -1599,6 +1720,7 @@ struct OpenXrProgram : IOpenXrProgram {
     m_secureMrProgram = SecureMR::CreateSecureMrProgram(m_instance, m_session);
     // Create overlay quad swapchain now that the app exists and can report its preferred overlay size.
     CreateOverlaySwapchain();
+    CreateCursorSwapchain();
     // Provide overlay size before framework/pipeline creation so app can align image sizes.
     if (m_secureMrProgram) {
       m_secureMrProgram->SetOverlaySize(m_overlaySwapchain.width, m_overlaySwapchain.height);
@@ -1666,6 +1788,13 @@ struct OpenXrProgram : IOpenXrProgram {
   bool m_overlayInitialized{false};
   std::vector<XrSwapchainImageBaseHeader*> m_overlayImages;  // Overlay swapchain images
   std::vector<uint8_t> m_overlayRgba;                        // Staging RGBA buffer for overlay updates
+  struct CursorSwapchain {
+    XrSwapchain handle{XR_NULL_HANDLE};
+    int width{0};
+    int height{0};
+  } m_cursorSwapchain;
+  bool m_cursorInitialized{false};
+  std::vector<XrSwapchainImageBaseHeader*> m_cursorImages;
   XrSpace m_viewSpace{XR_NULL_HANDLE};
 
   // The quad follows the left controller by default; the thumbstick click switches it back

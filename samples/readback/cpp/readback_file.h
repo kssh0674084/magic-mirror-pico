@@ -59,8 +59,8 @@ namespace SecureMR {
 class ReadbackCheck : public ISecureMR {
  public:
   struct Config {
-    int w = 512;
-    int h = 512;
+    int w = 768;
+    int h = 768;
   };
   struct ImageRGB {
     int w = 0, h = 0;

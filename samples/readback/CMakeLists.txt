@@ -14,3 +14,8 @@ include(../../base/base.cmake)
 
 # Hardware video encoding for the streaming uplink (NDK MediaCodec).
 target_link_libraries(${PROJECT_NAME} PRIVATE mediandk log jnigraphics)
+
+# Pure image-processing hot paths; compile only this file with optimisation so the SecureMR
+# framework sources (which must stay unoptimised) are unaffected.
+target_sources(${PROJECT_NAME} PRIVATE ${CMAKE_CURRENT_LIST_DIR}/cpp/fast_image.cpp)
+set_source_files_properties(${CMAKE_CURRENT_LIST_DIR}/cpp/fast_image.cpp PROPERTIES COMPILE_OPTIONS "-O2")

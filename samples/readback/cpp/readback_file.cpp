@@ -16,6 +16,7 @@
 #define STB_IMAGE_WRITE_IMPLEMENTATION
 
 #include "readback_file.h"
+#include "fast_image.h"
 #include "geometry.h"
 #include <deque>
 #include <condition_variable>
@@ -42,19 +43,111 @@ namespace {
 
 // Keep the uplink at a steady ~20 fps instead of chasing every readback frame: the server
 // output follows the input rate, and a jittery uplink shows up as a jittery picture.
-constexpr int kUplinkFps = 20;
+constexpr int kUplinkFps = 16;
 constexpr int kUplinkJpegQuality = 60;
-// 768x768 was measured too expensive on device (overlay 44 -> 20 fps) and the server
-// answers with 648x360 regardless, so the readback stays at 512.
-constexpr int kReadbackSize = 512;
-// Stream canvas used by the server and the web client (16:9). The VST readback tensor is a
-// 512x512 square picture with correct proportions, so it is centre-cropped to 16:9 and scaled
-// uniformly to this size before uplink and when shown raw (never stretched).
-constexpr int kStreamWidth = 840;
-constexpr int kStreamHeight = 480;
-// PRO 6000 box serves plain ws on 18080; override at runtime with
-// `adb shell setprop debug.magicmirror.ws wss://host:port/ws` (reconnect picks it up).
+// Higher readback resolution keeps more real detail in the 16:9 crop and the raw preview.
+constexpr int kReadbackSize = 768;
+// Stream canvas uploaded to the server. The server's session size must be a multiple of 24 on
+// both axes and the server snaps to the nearest multiple; the largest legal width at 720p (not
+// exceeding 1280) is 1272. The VST readback tensor is a square picture with correct proportions,
+// so it is centre-cropped to the stream aspect ratio and scaled uniformly to this size before
+// uplink and when shown raw (never stretched).
+constexpr int kStreamWidth = 1272;
+constexpr int kStreamHeight = 720;
+// 6 Mbps keeps 1272x720 @ 16fps sharp while staying well within the reference uplink budget.
+constexpr int kUplinkBitrate = 6000000;
+// PRO 6000 box serves plain ws on 18080. The URL can be changed at runtime from the in-app
+// SERVER panel (persisted in the app's internal storage and reconnecting immediately); an
+// `adb shell setprop debug.magicmirror.ws ws://host:port/ws` override is used when no in-app
+// URL has been saved yet.
 constexpr const char* kDefaultServerUrl = "ws://10.10.3.154:18080/ws";
+
+std::mutex gServerUrlMutex;
+bool gServerUrlLoaded = false;
+std::string gSavedServerUrl;
+std::mutex gStorageMutex;
+std::string gInternalFilesDir;
+
+std::string InternalDataDir() {
+  {
+    std::lock_guard<std::mutex> guard(gStorageMutex);
+    if (!gInternalFilesDir.empty()) return gInternalFilesDir;
+  }
+  auto* app = SecureMR::ReadbackCheck::gapp;
+  if (app == nullptr || app->activity == nullptr) return {};
+  const char* dir = app->activity->internalDataPath;
+  return (dir != nullptr && dir[0] != '\0') ? std::string(dir) : std::string();
+}
+
+std::string SavedServerUrlPath() {
+  const std::string dir = InternalDataDir();
+  return dir.empty() ? std::string() : dir + "/server_url.txt";
+}
+
+std::string TrimWhitespace(const std::string& input) {
+  size_t begin = 0;
+  size_t end = input.size();
+  auto isSpace = [](char c) { return c == ' ' || c == '\t' || c == '\r' || c == '\n'; };
+  while (begin < end && isSpace(input[begin])) ++begin;
+  while (end > begin && isSpace(input[end - 1])) --end;
+  return input.substr(begin, end - begin);
+}
+
+bool IsValidWsUrl(const std::string& url) {
+  return url.size() > 6 && (url.rfind("ws://", 0) == 0 || url.rfind("wss://", 0) == 0);
+}
+
+// Accepts "host:port/ws" or http(s):// forms and turns them into a WebSocket URL.
+std::string NormalizeServerUrl(const std::string& input) {
+  std::string url = TrimWhitespace(input);
+  if (url.empty()) return {};
+  if (url.rfind("http://", 0) == 0) {
+    url = "ws://" + url.substr(7);
+  } else if (url.rfind("https://", 0) == 0) {
+    url = "wss://" + url.substr(8);
+  } else if (url.find("://") == std::string::npos) {
+    url = "ws://" + url;
+  }
+  return IsValidWsUrl(url) ? url : std::string();
+}
+
+void LoadSavedServerUrlLocked() {
+  if (gServerUrlLoaded) return;
+  const std::string path = SavedServerUrlPath();
+  if (path.empty()) return;  // app paths not ready yet, try again next time
+  gServerUrlLoaded = true;
+  if (FILE* f = std::fopen(path.c_str(), "rb")) {
+    char buf[256] = {0};
+    const size_t count = std::fread(buf, 1, sizeof(buf) - 1, f);
+    std::fclose(f);
+    const std::string url = TrimWhitespace(std::string(buf, count));
+    if (IsValidWsUrl(url)) gSavedServerUrl = url;
+  }
+}
+
+std::string CurrentServerUrl() {
+  std::lock_guard<std::mutex> guard(gServerUrlMutex);
+  LoadSavedServerUrlLocked();
+  if (!gSavedServerUrl.empty()) return gSavedServerUrl;
+  char value[PROP_VALUE_MAX] = {0};
+  __system_property_get("debug.magicmirror.ws", value);
+  if (value[0] != '\0') return value;
+  return kDefaultServerUrl;
+}
+
+void SaveServerUrl(const std::string& url) {
+  std::lock_guard<std::mutex> guard(gServerUrlMutex);
+  gServerUrlLoaded = true;
+  gSavedServerUrl = url;
+  const std::string path = SavedServerUrlPath();
+  if (!path.empty()) {
+    if (FILE* f = std::fopen(path.c_str(), "wb")) {
+      std::fwrite(url.data(), 1, url.size(), f);
+      std::fclose(f);
+    }
+  }
+  LOGI("WS: server url set to %s", url.c_str());
+}
 
 // Styling prompts taken from the web client preset catalogue (v2_main.js / content.json);
 // the first one is used when the app starts.
@@ -119,6 +212,7 @@ jclass gWsClientClass = nullptr;
 jmethodID gSendTextMethod = nullptr;
 jmethodID gSendBinaryMethod = nullptr;
 jmethodID gStopMethod = nullptr;
+jmethodID gWsReconnectMethod = nullptr;
 jclass gReadbackClass = nullptr;
 jmethodID gDecodeJpegMethod = nullptr;
 jclass gH264DecoderClass = nullptr;
@@ -186,6 +280,38 @@ void StreamStopClient() {
   JNIEnv* env = StreamEnv();
   if (env == nullptr) return;
   env->CallStaticVoidMethod(gWsClientClass, gStopMethod);
+  if (env->ExceptionCheck()) env->ExceptionClear();
+}
+
+// Closes the active socket so the WsClient loop immediately reconnects to the new URL.
+void RequestWsReconnect() {
+  JNIEnv* env = StreamEnv();
+  if (env == nullptr) return;
+  jclass clientClass = nullptr;
+  jmethodID reconnectMethod = nullptr;
+  {
+    std::lock_guard<std::mutex> guard(gClassMutex);
+    if (gWsClientClass == nullptr) {
+      jclass local = env->FindClass("com/bytedance/pico/secure_mr_demo/readback/WsClient");
+      if (local != nullptr) {
+        gWsClientClass = static_cast<jclass>(env->NewGlobalRef(local));
+        env->DeleteLocalRef(local);
+      } else {
+        env->ExceptionClear();
+      }
+    }
+    if (gWsClientClass != nullptr && gWsReconnectMethod == nullptr) {
+      gWsReconnectMethod = env->GetStaticMethodID(gWsClientClass, "reconnectNow", "()V");
+      if (env->ExceptionCheck()) {
+        env->ExceptionClear();
+        gWsReconnectMethod = nullptr;
+      }
+    }
+    clientClass = gWsClientClass;
+    reconnectMethod = gWsReconnectMethod;
+  }
+  if (clientClass == nullptr || reconnectMethod == nullptr) return;
+  env->CallStaticVoidMethod(clientClass, reconnectMethod);
   if (env->ExceptionCheck()) env->ExceptionClear();
 }
 
@@ -512,6 +638,7 @@ constexpr HudGlyph kHudGlyphs[] = {
     {':', {0x00, 0x0C, 0x0C, 0x00, 0x0C, 0x0C, 0x00}},
     {'/', {0x01, 0x02, 0x02, 0x04, 0x08, 0x08, 0x10}},
     {'-', {0x00, 0x00, 0x00, 0x1F, 0x00, 0x00, 0x00}},
+    {'_', {0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x1F}},
     {' ', {0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00}},
 };
 
@@ -541,7 +668,13 @@ struct HudButton {
 
 constexpr int kStyleButtonAnime = 0;  // kPromptPresets[0] = "anime cel"
 constexpr int kStyleButtonPixel = 2;  // kPromptPresets[2] = "pixel art"
+constexpr int kServerButton = 2;      // third pill opens the server address editor
 std::atomic<int> gHudHoverButton{-1};
+std::atomic<int> gUrlHoverKey{-1};
+std::atomic<bool> gUrlEditorOpen{false};
+std::atomic<bool> gUrlEditorError{false};
+std::mutex gUrlEditorMutex;
+std::string gUrlEditorText;
 // Set while the right grip is held: the overlay shows the raw VST picture again.
 std::atomic<bool> gShowRawPreview{false};
 
@@ -561,7 +694,7 @@ struct MirrorLayout {
   int panelY0 = 0;
   int panelX1 = 0;
   int panelY1 = 0;
-  HudButton buttons[2];
+  HudButton buttons[3];
 };
 
 MirrorLayout GetMirrorLayout(int width, int height) {
@@ -580,9 +713,11 @@ MirrorLayout GetMirrorLayout(int width, int height) {
   const int btnH = std::max(26, height * 76 / 1000);
   const int btnY1 = height - (m.frameInset + m.frameThick + height * 14 / 1000);
   const int btnY0 = btnY1 - btnH;
-  const int btnW = (width - 2 * sidePad - gap) / 2;
+  const int btnW = (width - 2 * sidePad - 2 * gap) / 3;
   m.buttons[0] = {sidePad, btnY0, sidePad + btnW, btnY1, "ANIME", kStyleButtonAnime};
-  m.buttons[1] = {sidePad + btnW + gap, btnY0, width - sidePad, btnY1, "PIXEL", kStyleButtonPixel};
+  m.buttons[1] = {sidePad + btnW + gap, btnY0, sidePad + 2 * btnW + gap, btnY1, "PIXEL",
+                  kStyleButtonPixel};
+  m.buttons[2] = {sidePad + 2 * (btnW + gap), btnY0, width - sidePad, btnY1, "SERVER", -1};
 
   m.panelX0 = sidePad;
   m.panelX1 = width - sidePad;
@@ -592,10 +727,11 @@ MirrorLayout GetMirrorLayout(int width, int height) {
   return m;
 }
 
-void GetOverlayButtons(int width, int height, HudButton out[2]) {
+void GetOverlayButtons(int width, int height, HudButton out[3]) {
   const MirrorLayout layout = GetMirrorLayout(width, height);
   out[0] = layout.buttons[0];
   out[1] = layout.buttons[1];
+  out[2] = layout.buttons[2];
 }
 
 // Picture rectangle (overlay pixels) of the last composed frame, used by the pointer hit-test
@@ -745,12 +881,13 @@ void DrawOverlayButtons(std::vector<uint8_t>& rgba, int width, int height) {
   if (width <= 0 || height <= 0) return;
   const MirrorLayout layout = GetMirrorLayout(width, height);
   const int activePreset = gPromptIndex.load();
-  const int hover = gHudHoverButton.load();
+  const bool editorOpen = gUrlEditorOpen.load();
+  const int hover = editorOpen ? -1 : gHudHoverButton.load();
   const int textScale = std::max(2, width / 170);
   const int rim = std::max(2, width / 230);
-  for (int i = 0; i < 2; ++i) {
+  for (int i = 0; i < 3; ++i) {
     const HudButton& btn = layout.buttons[i];
-    const bool active = btn.preset == activePreset;
+    const bool active = btn.preset >= 0 ? (btn.preset == activePreset) : editorOpen;
     const bool hovered = hover == i;
     const float pillRadius = (btn.y1 - btn.y0) * 0.5f;
     int rimR = 120, rimG = 140, rimB = 190;
@@ -793,6 +930,243 @@ void DrawOverlayButtons(std::vector<uint8_t>& rgba, int width, int height) {
       DrawHudText(rgba, width, height, textScale, penX, penY, label, 224, 234, 255);
     }
   }
+}
+
+// ---------------------------------------------------------------------------
+// In-app server address editor
+// Opened by the SERVER pill under the mirror. The modal drawing and the ray hit-test share
+// BuildUrlEditorLayout so the on-screen keyboard keys match where the pointer lands.
+enum UrlKeyKind { kUrlKeyChar, kUrlKeyDel, kUrlKeyClear, kUrlKeyCancel, kUrlKeyOk };
+
+struct UrlKey {
+  int x0, y0, x1, y1;
+  std::string label;
+  char ch;
+  UrlKeyKind kind;
+};
+
+struct UrlEditorLayout {
+  int modalX0 = 0, modalY0 = 0, modalX1 = 0, modalY1 = 0;
+  int fieldX0 = 0, fieldY0 = 0, fieldX1 = 0, fieldY1 = 0;
+  int pad = 0;
+  int titleScale = 2;
+  int fieldScale = 2;
+  int keyScale = 3;
+  int bottomScale = 2;
+  std::vector<UrlKey> keys;
+};
+
+UrlEditorLayout BuildUrlEditorLayout(int width, int height) {
+  UrlEditorLayout l;
+  if (width <= 0 || height <= 0) return l;
+  const MirrorLayout ml = GetMirrorLayout(width, height);
+  l.modalX0 = ml.picAreaX0;
+  l.modalY0 = ml.picAreaY0;
+  l.modalX1 = ml.picAreaX1;
+  l.modalY1 = ml.picAreaY1;
+  l.pad = std::max(8, width / 64);
+  l.titleScale = std::max(2, width / 320);
+  l.fieldX0 = l.modalX0 + l.pad;
+  l.fieldX1 = l.modalX1 - l.pad;
+  l.fieldY0 = l.modalY0 + l.pad + 7 * l.titleScale + 10;
+  const int fieldH = std::max(36, height * 54 / 1000);
+  l.fieldY1 = l.fieldY0 + fieldH;
+  l.fieldScale = std::max(2, fieldH / 16);
+
+  const int keyTop = l.fieldY1 + 12;
+  const int keyBottom = l.modalY1 - l.pad;
+  const int rowGap = std::max(4, height / 180);
+  const int keyGap = std::max(4, width / 160);
+  const int rowH = (keyBottom - keyTop - 4 * rowGap) / 5;
+  if (rowH < 16) return l;
+  const int innerX0 = l.modalX0 + l.pad;
+  const int innerX1 = l.modalX1 - l.pad;
+  const int innerW = innerX1 - innerX0;
+  const int keyW = (innerW - 9 * keyGap) / 10;
+  if (keyW < 12) return l;
+  l.keyScale = std::max(2, std::min(5, std::min(rowH / 16, keyW / 10)));
+
+  const char* rows[4] = {"qwertyuiop", "asdfghjkl", "zxcvbnm.:", "0123456789"};
+  for (int r = 0; r < 4; ++r) {
+    const std::string chars(rows[r]);
+    const int rowY0 = keyTop + r * (rowH + rowGap);
+    const int rowY1 = rowY0 + rowH;
+    const int count = static_cast<int>(chars.size());
+    const int startOffset = count == 10 ? 0 : (keyW + keyGap) / 2;
+    for (int i = 0; i < count; ++i) {
+      UrlKey key;
+      key.x0 = innerX0 + startOffset + i * (keyW + keyGap);
+      key.y0 = rowY0;
+      key.x1 = key.x0 + keyW;
+      key.y1 = rowY1;
+      key.ch = chars[i];
+      key.label = std::string(1, chars[i]);
+      key.kind = kUrlKeyChar;
+      l.keys.push_back(key);
+    }
+  }
+
+  struct BottomSpec {
+    const char* label;
+    char ch;
+    UrlKeyKind kind;
+  };
+  const BottomSpec bottomKeys[] = {
+      {"/", '/', kUrlKeyChar},       {"-", '-', kUrlKeyChar},
+      {"_", '_', kUrlKeyChar},       {"DEL", 0, kUrlKeyDel},
+      {"CLR", 0, kUrlKeyClear},      {"CANCEL", 0, kUrlKeyCancel},
+      {"OK", 0, kUrlKeyOk},
+  };
+  const int bottomCount = static_cast<int>(sizeof(bottomKeys) / sizeof(bottomKeys[0]));
+  const int bw = (innerW - (bottomCount - 1) * keyGap) / bottomCount;
+  const int bottomY0 = keyTop + 4 * (rowH + rowGap);
+  const int bottomY1 = bottomY0 + rowH;
+  l.bottomScale = 2;
+  if (HudTextWidth("CANCEL", 3) <= bw - 12) l.bottomScale = 3;
+  for (int i = 0; i < bottomCount; ++i) {
+    UrlKey key;
+    key.x0 = innerX0 + i * (bw + keyGap);
+    key.y0 = bottomY0;
+    key.x1 = key.x0 + bw;
+    key.y1 = bottomY1;
+    key.label = bottomKeys[i].label;
+    key.ch = bottomKeys[i].ch;
+    key.kind = bottomKeys[i].kind;
+    l.keys.push_back(key);
+  }
+  return l;
+}
+
+void DrawUrlEditor(std::vector<uint8_t>& rgba, int width, int height) {
+  if (!gUrlEditorOpen.load()) return;
+  std::string text;
+  {
+    std::lock_guard<std::mutex> guard(gUrlEditorMutex);
+    text = gUrlEditorText;
+  }
+  const UrlEditorLayout l = BuildUrlEditorLayout(width, height);
+  if (l.modalX1 <= l.modalX0 || l.keys.empty()) return;
+
+  const float radius = width * 22 / 1000.f;
+  FillRoundedRect(rgba, width, height, l.modalX0, l.modalY0, l.modalX1, l.modalY1, radius, 8, 12, 26, 240);
+  StrokeRoundedRect(rgba, width, height, l.modalX0, l.modalY0, l.modalX1, l.modalY1, radius,
+                    std::max(2, width / 380), 118, 206, 255, 235);
+  DrawHudText(rgba, width, height, l.titleScale, l.modalX0 + l.pad, l.modalY0 + l.pad, "SERVER ADDRESS",
+              255, 228, 164);
+
+  const bool error = gUrlEditorError.load();
+  const float fieldRadius = (l.fieldY1 - l.fieldY0) * 0.3f;
+  FillRoundedRect(rgba, width, height, l.fieldX0, l.fieldY0, l.fieldX1, l.fieldY1, fieldRadius, 12, 18, 34, 255);
+  StrokeRoundedRect(rgba, width, height, l.fieldX0, l.fieldY0, l.fieldX1, l.fieldY1, fieldRadius,
+                    std::max(2, width / 420), error ? 255 : 96, error ? 120 : 212, error ? 120 : 255,
+                    240);
+
+  const int fs = l.fieldScale;
+  const int innerPad = std::max(8, width / 120);
+  const int maxChars = std::max(1, (l.fieldX1 - l.fieldX0 - 2 * innerPad) / (6 * fs));
+  std::string shown;
+  if (static_cast<int>(text.size()) >= maxChars) {
+    shown = text.substr(text.size() - static_cast<size_t>(maxChars - 1));
+  } else {
+    shown = text;
+  }
+  shown += "_";  // caret at the end of the editable address
+  const int textPenY = l.fieldY0 + ((l.fieldY1 - l.fieldY0) - 7 * fs) / 2;
+  DrawHudText(rgba, width, height, fs, l.fieldX0 + innerPad, textPenY, shown, 238, 246, 255);
+
+  const int hover = gUrlHoverKey.load();
+  for (int i = 0; i < static_cast<int>(l.keys.size()); ++i) {
+    const UrlKey& key = l.keys[i];
+    const bool hovered = i == hover;
+    int bgR = 24, bgG = 34, bgB = 60, rimR = 84, rimG = 114, rimB = 172;
+    if (key.kind == kUrlKeyOk) {
+      bgR = 20; bgG = 68; bgB = 54; rimR = 90; rimG = 230; rimB = 160;
+    } else if (key.kind == kUrlKeyCancel) {
+      bgR = 78; bgG = 28; bgB = 38; rimR = 230; rimG = 110; rimB = 120;
+    } else if (key.kind == kUrlKeyDel || key.kind == kUrlKeyClear) {
+      bgR = 54; bgG = 42; bgB = 64; rimR = 200; rimG = 150; rimB = 220;
+    }
+    if (hovered) {
+      bgR = 70; bgG = 96; bgB = 150; rimR = 255; rimG = 255; rimB = 255;
+    }
+    const float keyRadius = std::min(static_cast<float>(std::max(4, height / 90)),
+                                     (key.y1 - key.y0) * 0.22f);
+    FillRoundedRect(rgba, width, height, key.x0 - 1, key.y0 - 1, key.x1 + 1, key.y1 + 1, keyRadius, rimR,
+                    rimG, rimB, hovered ? 255 : 185);
+    FillRoundedRect(rgba, width, height, key.x0 + 3, key.y0 + 3, key.x1 - 3, key.y1 - 3,
+                    std::max(2.f, keyRadius - 2), bgR, bgG, bgB, 248);
+    const int scale = key.kind == kUrlKeyChar ? l.keyScale : l.bottomScale;
+    const int textW = HudTextWidth(key.label, scale);
+    const int penX = key.x0 + ((key.x1 - key.x0) - textW) / 2;
+    const int penY = key.y0 + ((key.y1 - key.y0) - 7 * scale) / 2;
+    DrawHudText(rgba, width, height, scale, penX, penY, key.label, hovered ? 255 : 236,
+                hovered ? 255 : 242, hovered ? 255 : 255);
+  }
+}
+
+void CloseUrlEditor() {
+  gUrlEditorOpen.store(false);
+  gUrlEditorError.store(false);
+  gUrlHoverKey.store(-1);
+  gHudHoverButton.store(-1);
+}
+
+void OpenUrlEditor() {
+  {
+    std::lock_guard<std::mutex> guard(gUrlEditorMutex);
+    gUrlEditorText = CurrentServerUrl();
+  }
+  gUrlEditorError.store(false);
+  gUrlHoverKey.store(-1);
+  gHudHoverButton.store(-1);
+  gUrlEditorOpen.store(true);
+  LOGI("UI: server editor opened");
+}
+
+void ActivateUrlKey(int index, int width, int height) {
+  const UrlEditorLayout l = BuildUrlEditorLayout(width, height);
+  if (index < 0 || index >= static_cast<int>(l.keys.size())) return;
+  const UrlKey key = l.keys[index];
+  bool close = false;
+  bool save = false;
+  std::string savedUrl;
+  {
+    std::lock_guard<std::mutex> guard(gUrlEditorMutex);
+    if (!gUrlEditorOpen.load()) return;
+    switch (key.kind) {
+      case kUrlKeyChar:
+        if (gUrlEditorText.size() < 64) gUrlEditorText.push_back(key.ch);
+        gUrlEditorError.store(false);
+        break;
+      case kUrlKeyDel:
+        if (!gUrlEditorText.empty()) gUrlEditorText.pop_back();
+        gUrlEditorError.store(false);
+        break;
+      case kUrlKeyClear:
+        gUrlEditorText.clear();
+        gUrlEditorError.store(false);
+        break;
+      case kUrlKeyCancel:
+        close = true;
+        break;
+      case kUrlKeyOk: {
+        const std::string normalized = NormalizeServerUrl(gUrlEditorText);
+        if (normalized.empty()) {
+          gUrlEditorError.store(true);
+        } else {
+          savedUrl = normalized;
+          save = true;
+          close = true;
+        }
+        break;
+      }
+    }
+  }
+  if (save) {
+    SaveServerUrl(savedUrl);
+    RequestWsReconnect();
+  }
+  if (close) CloseUrlEditor();
 }
 
 // Latest one-second window values, published by the stats loggers.
@@ -1012,7 +1386,7 @@ struct H264Encoder {
     AMediaFormat_setInt32(format, AMEDIAFORMAT_KEY_WIDTH, w);
     AMediaFormat_setInt32(format, AMEDIAFORMAT_KEY_HEIGHT, h);
     AMediaFormat_setInt32(format, AMEDIAFORMAT_KEY_COLOR_FORMAT, 21);  // NV12
-    AMediaFormat_setInt32(format, AMEDIAFORMAT_KEY_BIT_RATE, 4000000);
+    AMediaFormat_setInt32(format, AMEDIAFORMAT_KEY_BIT_RATE, kUplinkBitrate);
     AMediaFormat_setInt32(format, AMEDIAFORMAT_KEY_FRAME_RATE, kUplinkFps);
     AMediaFormat_setInt32(format, AMEDIAFORMAT_KEY_I_FRAME_INTERVAL, 1);
     AMediaFormat_setInt32(format, "latency", 1);  // low latency mode
@@ -1034,7 +1408,7 @@ struct H264Encoder {
     width = w;
     height = h;
     ptsUs = 0;
-    LOGI("H264: hardware encoder ready %dx%d @%dfps, 4 Mbps", w, h, kUplinkFps);
+    LOGI("H264: hardware encoder ready %dx%d @%dfps, %d Mbps", w, h, kUplinkFps, kUplinkBitrate / 1000000);
     return true;
   }
 
@@ -1149,39 +1523,7 @@ int64_t NumberField(const nlohmann::json& json, const char* key, int64_t fallbac
 void ResizeRgbCenterCrop(const std::vector<uint8_t>& src, int sw, int sh, int dw, int dh,
                          std::vector<uint8_t>& dst) {
   dst.resize(static_cast<size_t>(dw) * dh * 3);
-  int cropW = sw;
-  int cropH = sh;
-  int cropX = 0;
-  int cropY = 0;
-  if (static_cast<int64_t>(sw) * dh > static_cast<int64_t>(sh) * dw) {
-    cropW = static_cast<int>(static_cast<int64_t>(sh) * dw / dh);
-    if (cropW < 1) cropW = 1;
-    if (cropW > sw) cropW = sw;
-    cropX = (sw - cropW) / 2;
-  } else if (static_cast<int64_t>(sw) * dh < static_cast<int64_t>(sh) * dw) {
-    cropH = static_cast<int>(static_cast<int64_t>(sw) * dh / dw);
-    if (cropH < 1) cropH = 1;
-    if (cropH > sh) cropH = sh;
-    cropY = (sh - cropH) / 2;
-  }
-  std::vector<int> xs(dw);
-  for (int x = 0; x < dw; ++x) {
-    int sx = cropX + (2 * x + 1) * cropW / (2 * dw);
-    if (sx >= sw) sx = sw - 1;
-    xs[x] = sx * 3;
-  }
-  for (int y = 0; y < dh; ++y) {
-    int sy = cropY + (2 * y + 1) * cropH / (2 * dh);
-    if (sy >= sh) sy = sh - 1;
-    const uint8_t* row = src.data() + static_cast<size_t>(sy) * sw * 3;
-    uint8_t* out = dst.data() + static_cast<size_t>(y) * dw * 3;
-    for (int x = 0; x < dw; ++x) {
-      const int sx = xs[x];
-      out[x * 3 + 0] = row[sx + 0];
-      out[x * 3 + 1] = row[sx + 1];
-      out[x * 3 + 2] = row[sx + 2];
-    }
-  }
+  mmfast::ResizeCenterCrop(src.data(), sw, sh, dst.data(), dw, dh);
 }
 
 std::string BuildStartPayload() {
@@ -1384,6 +1726,21 @@ extern "C" {
 #endif
 
 JNIEXPORT void JNICALL
+Java_com_bytedance_pico_secure_1mr_1demo_readback_ReadbackActivity_nativeInitStorage(JNIEnv* env,
+                                                                                   jclass,
+                                                                                   jstring filesDir)
+{
+  if (filesDir == nullptr) return;
+  const char* utf = env->GetStringUTFChars(filesDir, nullptr);
+  if (utf == nullptr) return;
+  {
+    std::lock_guard<std::mutex> guard(gStorageMutex);
+    gInternalFilesDir = utf;
+  }
+  env->ReleaseStringUTFChars(filesDir, utf);
+}
+
+JNIEXPORT void JNICALL
 Java_com_bytedance_pico_secure_1mr_1demo_readback_ReadbackActivity_nativeSetPermission(
     JNIEnv* env,
     jclass,
@@ -1406,9 +1763,7 @@ Java_com_bytedance_pico_secure_1mr_1demo_readback_ReadbackActivity_nativeSetPerm
 JNIEXPORT jstring JNICALL
 Java_com_bytedance_pico_secure_1mr_1demo_readback_WsClient_nativeServerUrl(JNIEnv* env, jclass)
 {
-  char value[PROP_VALUE_MAX] = {0};
-  __system_property_get("debug.magicmirror.ws", value);
-  const std::string url = value[0] != '\0' ? value : kDefaultServerUrl;
+  const std::string url = CurrentServerUrl();
   return env->NewStringUTF(url.c_str());
 }
 
@@ -1531,26 +1886,9 @@ Java_com_bytedance_pico_secure_1mr_1demo_readback_H264OutputDecoder_nativeYuv420
 
   auto* out = static_cast<uint8_t*>(env->GetPrimitiveArrayCritical(outRgb, nullptr));
   if (out == nullptr) return;
-  // BT.601 limited-range YUV -> RGB24.
-  for (int j = 0; j < height; ++j) {
-    const uint8_t* yRow = yBase + static_cast<size_t>(j) * yRowStride;
-    const uint8_t* uRow = uBase + static_cast<size_t>(j >> 1) * uRowStride;
-    const uint8_t* vRow = vBase + static_cast<size_t>(j >> 1) * vRowStride;
-    uint8_t* dst = out + static_cast<size_t>(j) * width * 3;
-    for (int i = 0; i < width; ++i) {
-      const int yVal = yRow[i * yPixelStride];
-      const int uVal = static_cast<int>(uRow[(i >> 1) * uPixelStride]) - 128;
-      const int vVal = static_cast<int>(vRow[(i >> 1) * vPixelStride]) - 128;
-      const int c = yVal - 16;
-      const int r = (298 * c + 409 * vVal + 128) >> 8;
-      const int g = (298 * c - 100 * uVal - 208 * vVal + 128) >> 8;
-      const int b = (298 * c + 516 * uVal + 128) >> 8;
-      dst[0] = static_cast<uint8_t>(r < 0 ? 0 : (r > 255 ? 255 : r));
-      dst[1] = static_cast<uint8_t>(g < 0 ? 0 : (g > 255 ? 255 : g));
-      dst[2] = static_cast<uint8_t>(b < 0 ? 0 : (b > 255 ? 255 : b));
-      dst += 3;
-    }
-  }
+  // BT.601 limited-range YUV -> RGB24 (optimised hot path in fast_image.cpp).
+  mmfast::Yuv420ToRgb(yBase, yRowStride, yPixelStride, uBase, uRowStride, uPixelStride, vBase,
+                      vRowStride, vPixelStride, out, width, height);
   env->ReleasePrimitiveArrayCritical(outRgb, out, 0);
 }
 
@@ -1808,17 +2146,8 @@ bool ReadbackCheck::ComposeOverlayRgba(const uint8_t* src, int srcW, int srcH, i
     mRowMapSrcH = srcH;
   }
 
-  for (int y = 0; y < fitH; ++y) {
-    const uint8_t* srcRow = src + mRowOffsetY[y];
-    uint8_t* dstRow = out.data() + (static_cast<size_t>(offsetY + y) * width + offsetX) * 4;
-    for (int x = 0; x < fitW; ++x) {
-      const uint8_t* pixel = srcRow + mColOffsetX[x];
-      dstRow[x * 4 + 0] = pixel[0];
-      dstRow[x * 4 + 1] = pixel[1];
-      dstRow[x * 4 + 2] = pixel[2];
-      dstRow[x * 4 + 3] = 255;
-    }
-  }
+  mmfast::FitRgbToOverlay(src, out.data(), width, mColOffsetX.data(), mRowOffsetY.data(), fitW, fitH,
+                          offsetX, offsetY);
   return true;
 }
 
@@ -1851,13 +2180,16 @@ void ReadbackCheck::ComposeOverlayFromCurrent() {
       srcH = mFrameH;
       mComposeSrc.assign(mFrameRgb.begin(), mFrameRgb.end());
       if (mFrameW == mFrameH && mFrameW == kReadbackSize) {
-        // Centre-crop and scale to the same 16:9 frame as the styled output so the raw preview
-        // matches the server picture exactly.
-        std::vector<uint8_t> unsqueezed;
-        ResizeRgbCenterCrop(mComposeSrc, srcW, srcH, kStreamWidth, kStreamHeight, unsqueezed);
-        mComposeSrc.swap(unsqueezed);
-        srcW = kStreamWidth;
-        srcH = kStreamHeight;
+        // Centre-crop to the same framing as the styled output so the raw preview matches
+        // the server picture exactly; keep the crop at readback resolution and let
+        // ComposeOverlayRgba fit it to the mirror face (avoids a costly upscale on the compose path).
+        constexpr int kPreviewW = kReadbackSize;
+        constexpr int kPreviewH = (kReadbackSize * kStreamHeight + kStreamWidth / 2) / kStreamWidth;
+        std::vector<uint8_t> cropped;
+        ResizeRgbCenterCrop(mComposeSrc, srcW, srcH, kPreviewW, kPreviewH, cropped);
+        mComposeSrc.swap(cropped);
+        srcW = kPreviewW;
+        srcH = kPreviewH;
       }
       haveSource = true;
     }
@@ -1867,6 +2199,7 @@ void ReadbackCheck::ComposeOverlayFromCurrent() {
   if (!ComposeOverlayRgba(mComposeSrc.data(), srcW, srcH, overlayW, overlayH, mBackRgba)) return;
   DrawHudOverlay(mBackRgba, overlayW, overlayH);
   DrawOverlayButtons(mBackRgba, overlayW, overlayH);
+  DrawUrlEditor(mBackRgba, overlayW, overlayH);
 
   {
     std::lock_guard<std::mutex> guard(gDisplayMutex);
@@ -1915,6 +2248,7 @@ void ReadbackCheck::StopUplinkThread() {
 
 void ReadbackCheck::UplinkLoop() {
   const int minIntervalMs = 1000 / kUplinkFps;
+  std::vector<uint8_t> streamRgb;
   while (mUplinkRunning.load()) {
     {
       std::unique_lock<std::mutex> lock(mUplinkMutex);
@@ -1961,18 +2295,20 @@ void ReadbackCheck::UplinkLoop() {
     // Take the pacing timestamp before the resize/encode work so the whole per-frame CPU cost
     // counts inside the 1/20 s budget instead of being added on top of it.
     const auto frameTime = std::chrono::steady_clock::now();
+    const uint8_t* pixels = rgb.data();
+    int encodeW = width;
+    int encodeH = height;
     if (width != kStreamWidth || height != kStreamHeight) {
-      std::vector<uint8_t> streamRgb;
       ResizeRgbCenterCrop(rgb, width, height, kStreamWidth, kStreamHeight, streamRgb);
-      rgb.swap(streamRgb);
-      width = kStreamWidth;
-      height = kStreamHeight;
+      pixels = streamRgb.data();
+      encodeW = kStreamWidth;
+      encodeH = kStreamHeight;
     }
 
     const int64_t captureMs = NowUnixMs();
     const auto encodeStart = std::chrono::steady_clock::now();
     std::vector<uint8_t> encoded;
-    if (!gEncoder.Encode(rgb.data(), width, height, encoded)) continue;
+    if (!gEncoder.Encode(pixels, encodeW, encodeH, encoded)) continue;
     mLastEncodedGeneration = generation;
     const double encodeMs =
         std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - encodeStart).count();
@@ -1993,7 +2329,11 @@ void ReadbackCheck::UplinkLoop() {
       gStream.windowEncodeMs += encodeMs;
     }
 
-    DumpUploadFrameOnce(rgb, width, height);
+    if (pixels == streamRgb.data()) {
+      DumpUploadFrameOnce(streamRgb, encodeW, encodeH);
+    } else {
+      DumpUploadFrameOnce(rgb, encodeW, encodeH);
+    }
 
     OutgoingFrame frame;
     frame.sessionId = sessionId;
@@ -2040,8 +2380,8 @@ void ReadbackCheck::DecodeLoop() {
 
       const int sessionWidth = gSessionWidth.load();
       const int sessionHeight = gSessionHeight.load();
-      const int width = sessionWidth > 0 ? sessionWidth : 840;
-      const int height = sessionHeight > 0 ? sessionHeight : 480;
+      const int width = sessionWidth > 0 ? sessionWidth : kStreamWidth;
+      const int height = sessionHeight > 0 ? sessionHeight : kStreamHeight;
       if (!DecodeH264NativeRgb(chunk.data, chunk.key, width, height, rgb)) continue;
 
       {
@@ -2150,29 +2490,63 @@ void ReadbackCheck::SetOverlayPointer(bool active, const XrVector3f& rayOrigin, 
   mPointerV = v;
 
   int hover = -1;
+  int keyHover = -1;
   const int width = mOverlayW;
   const int height = mOverlayH;
+  const bool editorOpen = gUrlEditorOpen.load();
   if (active && width > 0 && height > 0 && u >= 0.f && u <= 1.f && v >= 0.f && v <= 1.f) {
-    HudButton buttons[2];
-    GetOverlayButtons(width, height, buttons);
     const int px = static_cast<int>(u * width);
     const int py = static_cast<int>(v * height);
-    for (int i = 0; i < 2; ++i) {
-      if (px >= buttons[i].x0 && px <= buttons[i].x1 && py >= buttons[i].y0 && py <= buttons[i].y1) {
-        hover = i;
-        break;
+    if (editorOpen) {
+      const UrlEditorLayout l = BuildUrlEditorLayout(width, height);
+      for (int i = 0; i < static_cast<int>(l.keys.size()); ++i) {
+        const UrlKey& key = l.keys[i];
+        if (px >= key.x0 && px <= key.x1 && py >= key.y0 && py <= key.y1) {
+          keyHover = i;
+          break;
+        }
+      }
+    } else {
+      HudButton buttons[3];
+      GetOverlayButtons(width, height, buttons);
+      for (int i = 0; i < 3; ++i) {
+        if (px >= buttons[i].x0 && px <= buttons[i].x1 && py >= buttons[i].y0 && py <= buttons[i].y1) {
+          hover = i;
+          break;
+        }
       }
     }
   }
-  const int previousHover = gHudHoverButton.exchange(hover);
-  bool repaint = previousHover != hover;
 
-  // One press selects the hovered style button.
-  if (pressed && !mPointerPressed && hover >= 0) {
-    const int preset = hover == 0 ? kStyleButtonAnime : kStyleButtonPixel;
-    if (gPromptIndex.load() != preset) {
-      SetPromptPreset(preset);
-      repaint = true;
+  bool repaint = false;
+  const int previousKeyHover = gUrlHoverKey.exchange(keyHover);
+  if (editorOpen) {
+    // Reuse the existing pointer feedback (green beam, enlarged cursor) for hovered keys.
+    const int beamHover = keyHover >= 0 ? 0 : -1;
+    const int previousBeamHover = gHudHoverButton.exchange(beamHover);
+    repaint = previousKeyHover != keyHover || previousBeamHover != beamHover;
+  } else {
+    const int previousHover = gHudHoverButton.exchange(hover);
+    repaint = previousHover != hover;
+  }
+
+  if (pressed && !mPointerPressed) {
+    if (editorOpen) {
+      if (keyHover >= 0) {
+        ActivateUrlKey(keyHover, width, height);
+        repaint = true;
+      }
+    } else if (hover >= 0) {
+      if (hover == kServerButton) {
+        OpenUrlEditor();
+        repaint = true;
+      } else {
+        const int preset = hover == 0 ? kStyleButtonAnime : kStyleButtonPixel;
+        if (gPromptIndex.load() != preset) {
+          SetPromptPreset(preset);
+          repaint = true;
+        }
+      }
     }
   }
   mPointerPressed = pressed;
@@ -2240,45 +2614,8 @@ bool ReadbackCheck::UpdateUserMesh(std::vector<Geometry::Vertex>& outVerts, std:
   };
   addRibbon(sideA);
   addRibbon(sideB);
-
-  // Contact cursor: a small two-tone disc where the ray touches the mirror surface, so the
-  // pointer reads as landing on the screen instead of passing through it.
-  const bool onSurface =
-      mPointerU >= 0.f && mPointerU <= 1.f && mPointerV >= 0.f && mPointerV <= 1.f;
-  if (onSurface) {
-    auto addDisc = [&](const XrVector3f& center, float radius, const XrVector3f& discColor,
-                       int segments) {
-      const uint16_t base = static_cast<uint16_t>(outVerts.size());
-      Geometry::Vertex centerVertex{};
-      centerVertex.Position = center;
-      centerVertex.Color = discColor;
-      outVerts.push_back(centerVertex);
-      for (int i = 0; i < segments; ++i) {
-        const float angle = 2.f * 3.14159265f * i / segments;
-        const float ca = std::cos(angle) * radius;
-        const float sa = std::sin(angle) * radius;
-        Geometry::Vertex v{};
-        v.Position = {center.x + sideA.x * ca + sideB.x * sa,
-                      center.y + sideA.y * ca + sideB.y * sa,
-                      center.z + sideA.z * ca + sideB.z * sa};
-        v.Color = discColor;
-        outVerts.push_back(v);
-      }
-      for (int i = 0; i < segments; ++i) {
-        outIdx.push_back(base);
-        outIdx.push_back(base + 1 + i);
-        outIdx.push_back(base + 1 + (i + 1) % segments);
-      }
-    };
-    // Pull the discs a few millimetres toward the controller so they sit in front of the quad.
-    const XrVector3f outerCenter{mRayEnd.x - dir.x * 0.004f, mRayEnd.y - dir.y * 0.004f,
-                                 mRayEnd.z - dir.z * 0.004f};
-    const XrVector3f innerCenter{mRayEnd.x - dir.x * 0.005f, mRayEnd.y - dir.y * 0.005f,
-                                 mRayEnd.z - dir.z * 0.005f};
-    const float scale = gHudHoverButton.load() >= 0 ? 1.25f : 1.0f;
-    addDisc(outerCenter, 0.0105f * scale, color, 18);
-    addDisc(innerCenter, 0.0052f * scale, XrVector3f{1.f, 1.f, 1.f}, 14);
-  }
+  // The contact cursor is a separate topmost composition layer (see openxr_program.cpp) so it
+  // is never covered by the mirror quad, buttons or the server address keyboard.
   return true;
 }
 

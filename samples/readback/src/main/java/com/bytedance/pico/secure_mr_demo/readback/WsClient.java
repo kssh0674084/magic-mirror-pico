@@ -48,6 +48,12 @@ public final class WsClient {
         if (current != null) current.close();
     }
 
+    /** Drops the active socket so the run loop reconnects with the (possibly new) URL. */
+    public static void reconnectNow() {
+        SimpleWebSocket current = current();
+        if (current != null) current.close();
+    }
+
     public static void sendText(String text) {
         SimpleWebSocket current = current();
         if (current == null) {
