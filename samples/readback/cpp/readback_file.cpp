@@ -97,18 +97,62 @@ bool IsValidWsUrl(const std::string& url) {
   return url.size() > 6 && (url.rfind("ws://", 0) == 0 || url.rfind("wss://", 0) == 0);
 }
 
-// Accepts "host:port/ws" or http(s):// forms and turns them into a WebSocket URL.
+// Accepts a bare IP/host such as "10.10.3.154" and fills in the defaults
+// (ws://, :18080, /ws). Full URLs and explicit port/path forms are kept as entered.
 std::string NormalizeServerUrl(const std::string& input) {
   std::string url = TrimWhitespace(input);
   if (url.empty()) return {};
-  if (url.rfind("http://", 0) == 0) {
-    url = "ws://" + url.substr(7);
-  } else if (url.rfind("https://", 0) == 0) {
-    url = "wss://" + url.substr(8);
-  } else if (url.find("://") == std::string::npos) {
+  const size_t schemePos = url.find("://");
+  if (schemePos != std::string::npos) {
+    std::string scheme = url.substr(0, schemePos);
+    for (char& c : scheme) {
+      if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+    }
+    if (scheme == "http") {
+      scheme = "ws";
+    } else if (scheme == "https") {
+      scheme = "wss";
+    }
+    if (scheme != "ws" && scheme != "wss") return {};
+    url = scheme + "://" + url.substr(schemePos + 3);
+  } else {
     url = "ws://" + url;
   }
-  return IsValidWsUrl(url) ? url : std::string();
+  const size_t schemeEnd = url.find("://") + 3;
+  const size_t pathPos = url.find('/', schemeEnd);
+  std::string authority = pathPos == std::string::npos
+                              ? url.substr(schemeEnd)
+                              : url.substr(schemeEnd, pathPos - schemeEnd);
+  std::string path = pathPos == std::string::npos ? std::string() : url.substr(pathPos);
+  if (authority.empty()) return {};
+  bool hasPort = false;
+  if (authority[0] == '[') {
+    const size_t close = authority.find(']');
+    if (close == std::string::npos) return {};
+    hasPort = close + 1 < authority.size() && authority[close + 1] == ':';
+  } else {
+    hasPort = authority.find(':') != std::string::npos;
+  }
+  if (!hasPort) authority += ":18080";
+  if (path.empty() || path == "/") path = "/ws";
+  const std::string normalized = url.substr(0, schemeEnd) + authority + path;
+  return IsValidWsUrl(normalized) ? normalized : std::string();
+}
+
+// Show "IP:port" for plain ws URLs so the user only edits host and port; other URLs are
+// shown in full.
+std::string ServerUrlForEditor(const std::string& url) {
+  const std::string prefix = "ws://";
+  const std::string suffix = "/ws";
+  if (url.rfind(prefix, 0) == 0 && url.size() > prefix.size() + suffix.size() &&
+      url.compare(url.size() - suffix.size(), suffix.size(), suffix) == 0) {
+    const std::string authority =
+        url.substr(prefix.size(), url.size() - prefix.size() - suffix.size());
+    if (authority.find('/') == std::string::npos && authority.find('@') == std::string::npos) {
+      return authority;
+    }
+  }
+  return url;
 }
 
 void LoadSavedServerUrlLocked() {
@@ -1051,8 +1095,8 @@ void DrawUrlEditor(std::vector<uint8_t>& rgba, int width, int height) {
   FillRoundedRect(rgba, width, height, l.modalX0, l.modalY0, l.modalX1, l.modalY1, radius, 8, 12, 26, 240);
   StrokeRoundedRect(rgba, width, height, l.modalX0, l.modalY0, l.modalX1, l.modalY1, radius,
                     std::max(2, width / 380), 118, 206, 255, 235);
-  DrawHudText(rgba, width, height, l.titleScale, l.modalX0 + l.pad, l.modalY0 + l.pad, "SERVER ADDRESS",
-              255, 228, 164);
+  DrawHudText(rgba, width, height, l.titleScale, l.modalX0 + l.pad, l.modalY0 + l.pad,
+              "SERVER IP:PORT", 255, 228, 164);
 
   const bool error = gUrlEditorError.load();
   const float fieldRadius = (l.fieldY1 - l.fieldY0) * 0.3f;
@@ -1114,7 +1158,7 @@ void CloseUrlEditor() {
 void OpenUrlEditor() {
   {
     std::lock_guard<std::mutex> guard(gUrlEditorMutex);
-    gUrlEditorText = CurrentServerUrl();
+    gUrlEditorText = ServerUrlForEditor(CurrentServerUrl());
   }
   gUrlEditorError.store(false);
   gUrlHoverKey.store(-1);
